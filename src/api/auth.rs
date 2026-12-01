@@ -311,13 +311,14 @@ impl MaxClient {
     ) -> ClientResult<(Response, Option<Response>, SyncState)> {
         let mut sync_state = sync_state.unwrap_or_default();
 
-        let (token, identity, calls_seed, version_provider) = {
+        let (token, identity, calls_seed, version_provider, interactive) = {
             let state = self.state.lock().await;
             (
                 state.token.clone().ok_or_else(|| Error::ConnectionFailed("No token set".into()))?,
              state.identity.clone().ok_or_else(|| Error::ConnectionFailed("No identity set".into()))?,
              state.calls_seed,
              state.version_provider.clone(),
+             state.interactive,
             )
         };
 
@@ -329,14 +330,14 @@ impl MaxClient {
             json!({
                 "token": token,
                 "chatsCount": 40,
-                "interactive": true,
+                "interactive": interactive,
                 "chatsSync": sync_state.chats_sync,
                 "contactsSync": sync_state.contacts_sync,
                 "presenceSync": -1,
             })
         } else {
             let mut p = json!({
-                "interactive": true,
+                "interactive": interactive,
                 "token": token,
                 "presenceSync": -1,
                 "exp": {
