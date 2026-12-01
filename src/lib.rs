@@ -1002,19 +1002,32 @@ impl MaxClient {
         let payload = match resp.opcode {
             1 => json!({}),
             128 => {
+                let as_num = |v: &Value| -> Value {
+                    if let Some(s) = v.as_str() {
+                        if let Ok(n) = s.parse::<i64>() {
+                            return Value::from(n);
+                        }
+                        if let Ok(n) = s.parse::<u64>() {
+                            return Value::from(n);
+                        }
+                    }
+                    v.clone()
+                };
                 let chat_id = resp.payload.get("chatId")?;
                 let msg = resp.payload.get("message")?;
                 let msg_id = msg.get("id")?;
                 let mut map = serde_json::Map::new();
-                map.insert("chatId".to_string(), chat_id.clone());
-                map.insert("messageId".to_string(), msg_id.clone());
-                if let Some(post_id) = resp.payload.get("postId").filter(|v| v.as_i64().unwrap_or(0) != 0) {
-                    map.insert("postId".to_string(), post_id.clone());
+                map.insert("chatId".to_string(), as_num(chat_id));
+                map.insert("messageId".to_string(), as_num(msg_id));
+                if let Some(post_id) = resp.payload.get("postId").filter(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                        .unwrap_or(0)
+                        != 0
+                }) {
+                    map.insert("postId".to_string(), as_num(post_id));
                 }
-                if msg.get("type").and_then(|v| v.as_str()) == Some("GROUP")
-                    || resp.payload.pointer("/chat/type").and_then(|v| v.as_str()) == Some("CHAT")
-                    || chat_id.as_i64().map(|id| id < 0).unwrap_or(false)
-                {
+                if msg.get("type").and_then(|v| v.as_str()) == Some("GROUP") {
                     map.insert("chatType".to_string(), json!("GROUP_CHAT"));
                 }
                 Value::Object(map)
@@ -1048,7 +1061,11 @@ impl MaxClient {
     ) {
         loop {
             tokio::select! {
-                msg_result = reader.next_message() => {
+                read_res = timeout(Duration::from_secs(75), reader.next_message()) => {
+                    let msg_result = match read_res {
+                        Ok(r) => r,
+                        Err(_) => Err(Error::ConnectionClosed("Read timeout (75s)".to_string())),
+                    };
                     match msg_result {
                         Ok(Some(resp)) => {
                             let seq = resp.seq;
