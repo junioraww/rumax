@@ -191,6 +191,16 @@ struct WriteCommand {
     done: oneshot::Sender<ClientResult<()>>,
 }
 
+pub type RemoteCallHook = Arc<
+    dyn Fn(
+            u16,
+            Value,
+            u8,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClientResult<Response>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct ClientState {
     writer_tx: Option<mpsc::Sender<WriteCommand>>,
     seq: u64,
@@ -224,6 +234,7 @@ struct ClientState {
     http_client_generation: u64,
     http_client_proxy_version: u64,
     is_vpn: Option<bool>,
+    remote_call_hook: Option<RemoteCallHook>,
 }
 
 pub enum ClientMode {
@@ -274,6 +285,7 @@ impl MaxClient {
                 http_client_generation: 0,
                 http_client_proxy_version: 0,
                 is_vpn: None,
+                remote_call_hook: None,
             })),
             event_tx,
         }
@@ -356,6 +368,18 @@ impl MaxClient {
 
     pub async fn set_presence(&self, online: bool) {
         self.state.lock().await.interactive = online;
+    }
+
+    pub async fn set_remote_call_hook(&self, hook: Option<RemoteCallHook>) {
+        self.state.lock().await.remote_call_hook = hook;
+    }
+
+    pub fn with_remote_call_hook(hook: RemoteCallHook) -> Self {
+        let client = Self::new();
+        if let Ok(mut state) = client.state.try_lock() {
+            state.remote_call_hook = Some(hook);
+        }
+        client
     }
 
     pub async fn get_token(&self) -> Option<String> {
@@ -911,6 +935,13 @@ impl MaxClient {
                 if self.active {
                     self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.seq);
                 }
+            }
+        }
+
+        if expected_generation.is_none() {
+            let hook_opt = self.state.lock().await.remote_call_hook.clone();
+            if let Some(hook) = hook_opt {
+                return hook(opcode, payload, cmd).await;
             }
         }
 
