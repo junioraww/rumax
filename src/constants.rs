@@ -6,8 +6,8 @@ impl Constants {
     pub const MOBILE_HOST: &'static str = "api2.oneme.ru";
     pub const MOBILE_PORT: u16 = 443;
     pub const ORIGIN_HEADER: &'static str = "https://web.max.ru";
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(10000);
-    pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(30000);
+    pub const PING_INTERVAL: Duration = Duration::from_secs(29);
     pub const WEB_USER_AGENT: &'static str =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     pub const USER_AGENT: &'static str = Self::WEB_USER_AGENT;

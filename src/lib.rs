@@ -99,6 +99,7 @@ pub fn reset_shared_http_client() {
 }
 
 pub fn http_client_builder_for(proxy_cfg: Option<&ProxyConfig>) -> reqwest::ClientBuilder {
+    ensure_tls_provider();
     let mut builder = reqwest::Client::builder()
         .user_agent(Constants::WEB_USER_AGENT);
     if let Ok(cert) = reqwest::Certificate::from_pem(MINTSIFRY_ROOT_CA) {
@@ -250,6 +251,7 @@ pub struct MaxClient {
 
 impl MaxClient {
     pub fn new() -> Self {
+        ensure_tls_provider();
         let (shutdown_tx, _) = broadcast::channel(1);
         let (event_tx, _) = broadcast::channel(64);
         MaxClient {
@@ -1004,7 +1006,11 @@ impl MaxClient {
             Ok(Ok(Ok(response))) => {
                 pending_guard.active = false;
                 trace!("Получен ответ для seq: {}", response.seq);
-                if response.payload.get("error").is_some() {
+                if response.cmd == 3 || response.payload.get("error").is_some() {
+                    if response.payload.get("error").and_then(|v| v.as_str()) == Some("proto.state") {
+                        warn!("Сервер вернул proto.state (seq={}); сброс соединения", response.seq);
+                        self.invalidate_connection(generation, "proto.state").await;
+                    }
                     Err(Error::ApiResponse(response.payload))
                 } else {
                     Ok(response)
@@ -1031,7 +1037,7 @@ impl MaxClient {
             return None;
         }
         let payload = match resp.opcode {
-            1 => json!({}),
+            1 => Value::Null,
             128 => {
                 let as_num = |v: &Value| -> Value {
                     if let Some(s) = v.as_str() {
@@ -1112,32 +1118,61 @@ impl MaxClient {
                                 }));
                                 let _ = sender.send(Ok(resp));
                             } else {
-                                let state_guard = state.lock().await;
-                                if state_guard.generation == generation && state_guard.writer_tx.is_some() {
-                                    if let (Some(tx), Some(ack_req)) = (state_guard.writer_tx.clone(), Self::build_push_ack(&resp)) {
-                                        let (done_tx, done_rx) = oneshot::channel();
-                                        let cmd = WriteCommand {
-                                            request: ack_req,
-                                            generation,
-                                            done: done_tx,
-                                        };
-                                        match tx.try_send(cmd) {
-                                            Ok(()) => {
-                                                tokio::spawn(async move {
-                                                    let _ = done_rx.await;
-                                                });
+                                let is_reconnect = resp.cmd == 0 && resp.opcode == 3;
+                                let mut should_break_reconnect = false;
+                                {
+                                    let mut state_guard = state.lock().await;
+                                    if state_guard.generation == generation && state_guard.writer_tx.is_some() {
+                                        if is_reconnect {
+                                            if let Some(redirect) = resp.payload.get("redirectHost").and_then(|v| v.as_str()) {
+                                                let mut parts = redirect.splitn(2, ':');
+                                                if let Some(host) = parts.next().filter(|h| !h.is_empty()) {
+                                                    state_guard.mobile_host = host.to_string();
+                                                    if let Some(port) = parts.next().and_then(|p| p.parse::<u16>().ok()) {
+                                                        state_guard.mobile_port = port;
+                                                    }
+                                                }
                                             }
-                                            Err(e) => {
-                                                warn!("Не удалось поставить ACK (opcode={}) в очередь записи: {}", resp.opcode, e);
+                                            let _ = event_sender.send(json!({
+                                                "type": "rx",
+                                                "response": resp
+                                            }));
+                                            Self::close_generation_state(&mut state_guard, &event_sender, generation);
+                                            should_break_reconnect = true;
+                                        } else {
+                                            if let (Some(tx), Some(ack_req)) = (state_guard.writer_tx.clone(), Self::build_push_ack(&resp)) {
+                                                let (done_tx, done_rx) = oneshot::channel();
+                                                let cmd = WriteCommand {
+                                                    request: ack_req,
+                                                    generation,
+                                                    done: done_tx,
+                                                };
+                                                match tx.try_send(cmd) {
+                                                    Ok(()) => {
+                                                        tokio::spawn(async move {
+                                                            let _ = done_rx.await;
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        warn!("Не удалось поставить ACK (opcode={}) в очередь записи: {}", resp.opcode, e);
+                                                    }
+                                                }
                                             }
+                                            let _ = event_sender.send(json!({
+                                                "type": "rx",
+                                                "response": resp
+                                            }));
                                         }
+                                    } else {
+                                        debug!("Пропускаем устаревший ответ как rx для старого поколения {}", generation);
                                     }
-                                    let _ = event_sender.send(json!({
-                                        "type": "rx",
-                                        "response": resp
-                                    }));
-                                } else {
-                                    debug!("Пропускаем устаревший ответ как rx для старого поколения {}", generation);
+                                }
+                                if should_break_reconnect {
+                                    let mut pending_guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                                    for (_, sender) in pending_guard.drain() {
+                                        let _ = sender.send(Err(Error::ConnectionClosed("RECONNECT requested by server".to_string())));
+                                    }
+                                    break;
                                 }
                             }
                         },
