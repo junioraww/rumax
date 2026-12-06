@@ -28,6 +28,8 @@ pub struct SyncState {
     pub banners_sync: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_hash: Option<serde_json::Value>,
+    #[serde(default)]
+    pub aid_enabled: bool,
 }
 
 impl Default for SyncState {
@@ -40,6 +42,7 @@ impl Default for SyncState {
             last_login: -1,
             banners_sync: -1,
             config_hash: None,
+            aid_enabled: false,
         }
     }
 }
@@ -371,9 +374,11 @@ impl MaxClient {
                 }
             }
 
-            if let Some(a_id) = &identity.a_id {
-                if !a_id.is_empty() {
-                    p["aId"] = json!(a_id);
+            if sync_state.aid_enabled {
+                if let Some(a_id) = &identity.a_id {
+                    if !a_id.is_empty() {
+                        p["aId"] = json!(a_id);
+                    }
                 }
             }
 
@@ -402,6 +407,13 @@ impl MaxClient {
             if let Some(hash) = config.get("hash") {
                 sync_state.config_hash = Some(hash.clone());
             }
+            if let Some(aid_flag) = config
+                .pointer("/server/aid-enabled")
+                .or_else(|| config.get("aid-enabled"))
+                .and_then(|v| v.as_bool())
+            {
+                sync_state.aid_enabled = aid_flag;
+            }
         }
 
         let mut login2_response_opt = None;
@@ -426,6 +438,14 @@ impl MaxClient {
                         Ok(login2_response) => {
                             if let Some(hash) = login2_response.payload.pointer("/config/hash") {
                                 sync_state.config_hash = Some(hash.clone());
+                            }
+                            if let Some(aid_flag) = login2_response
+                                .payload
+                                .pointer("/config/server/aid-enabled")
+                                .or_else(|| login2_response.payload.pointer("/config/aid-enabled"))
+                                .and_then(|v| v.as_bool())
+                            {
+                                sync_state.aid_enabled = aid_flag;
                             }
                             login2_response_opt = Some(login2_response);
                         }
@@ -743,5 +763,52 @@ mod tests {
         assert_eq!(second_payload["lastLogin"], 42);
         assert_eq!(second_payload["bannersSync"], 42);
         assert_eq!(second_payload["presenceSync"], -1);
+    }
+
+    #[tokio::test]
+    async fn sync_gates_aid_on_server_flag() {
+        let client = MaxClient::new();
+        let (writer, mut commands) = mpsc::channel::<WriteCommand>(1);
+        let pending = {
+            let mut state = client.state.lock().await;
+            state.token = Some("test".to_owned());
+            state.identity = Some(crate::models::Identity::generate_mobile());
+            state.calls_seed = Some(1);
+            state.is_closed = false;
+            state.writer_tx = Some(writer);
+            state.pending.clone()
+        };
+
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let request = command.request;
+                let payload = json!({
+                    "time": 42,
+                    "config": {
+                        "server": {
+                            "aid-enabled": true
+                        }
+                    }
+                });
+                command.done.send(Ok(())).unwrap();
+                pending.lock().unwrap().remove(&request.seq).unwrap().send(Ok(Response {
+                    ver: request.ver,
+                    cmd: request.cmd,
+                    seq: request.seq,
+                    opcode: request.opcode,
+                    payload,
+                })).unwrap();
+            }
+        });
+
+        let mut events = client.subscribe();
+        let (_, _, state) = client.sync(None).await.unwrap();
+        let first_login = events.try_recv().unwrap();
+        assert!(first_login["request"]["payload"].get("aId").is_none());
+        assert!(state.aid_enabled);
+
+        client.sync(Some(state)).await.unwrap();
+        let second_login = events.try_recv().unwrap();
+        assert!(second_login["request"]["payload"].get("aId").is_some());
     }
 }

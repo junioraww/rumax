@@ -271,26 +271,51 @@ fn json_to_msgpack(val: &JsonValue) -> MsgPackValue {
 }
 
 pub(crate) fn encode_binary_frame(request: &Request) -> ClientResult<BytesMut> {
-    let mp_payload = json_to_msgpack(&request.payload);
+    let payload_bytes = if request.payload.is_null() {
+        Vec::new()
+    } else {
+        let mp_payload = json_to_msgpack(&request.payload);
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &mp_payload)
+            .map_err(|e| Error::SendFailed(format!("MsgPack encode error: {}", e)))?;
+        bytes
+    };
 
-    let mut payload_bytes = Vec::new();
-    rmpv::encode::write_value(&mut payload_bytes, &mp_payload)
-        .map_err(|e| Error::SendFailed(format!("MsgPack encode error: {}", e)))?;
-
-    let payload_len = payload_bytes.len();
-    if payload_len > 0xFFFFFF {
+    let uncompressed_len = payload_bytes.len();
+    if uncompressed_len > 0xFFFFFF {
         return Err(Error::SendFailed("Payload too large".into()));
     }
 
-    let mut buffer = BytesMut::with_capacity(10 + payload_len);
+    let (comp_flag, wire_bytes): (u32, std::borrow::Cow<'_, [u8]>) = if uncompressed_len >= 32 {
+        let compressed = lz4_flex::block::compress(&payload_bytes);
+        if !compressed.is_empty() && compressed.len() < uncompressed_len {
+            let cof = (uncompressed_len / compressed.len()) + 1;
+            if cof <= 254 {
+                (cof as u32, std::borrow::Cow::Owned(compressed))
+            } else {
+                (0, std::borrow::Cow::Borrowed(&payload_bytes))
+            }
+        } else {
+            (0, std::borrow::Cow::Borrowed(&payload_bytes))
+        }
+    } else {
+        (0, std::borrow::Cow::Borrowed(&payload_bytes))
+    };
+
+    let wire_len = wire_bytes.len();
+    if wire_len > 0xFFFFFF {
+        return Err(Error::SendFailed("Payload too large".into()));
+    }
+
+    let mut buffer = BytesMut::with_capacity(10 + wire_len);
     buffer.put_u8(request.ver as u8);
     buffer.put_u8(request.cmd as u8);
     buffer.put_u16(request.seq as u16);
     buffer.put_u16(request.opcode);
 
-    let packed_len = (payload_len as u32) & 0xFFFFFF;
+    let packed_len = (comp_flag << 24) | ((wire_len as u32) & 0xFFFFFF);
     buffer.put_u32(packed_len);
-    buffer.put_slice(&payload_bytes);
+    buffer.put_slice(&wire_bytes);
 
     Ok(buffer)
 }
@@ -313,10 +338,25 @@ pub(crate) fn decode_binary_payload(
         });
     }
 
+    const MAX_DECOMPRESSED_SIZE: usize = 5 * 1024 * 1024;
     let decompressed;
-    let final_payload_bytes: &[u8] = if comp_flag != 0 {
-        let max_size = 5 * 1024 * 1024;
-        decompressed = lz4_flex::block::decompress(payload_buf, max_size)
+    let final_payload_bytes: &[u8] = if comp_flag == 0xFF {
+        use std::io::Read;
+        let mut decoder = zstd::stream::read::Decoder::new(payload_buf)
+            .map_err(|e| Error::ApiResponse(serde_json::json!({"error": "Zstd error", "details": e.to_string()})))?;
+        let mut buf = Vec::new();
+        decoder
+            .by_ref()
+            .take((MAX_DECOMPRESSED_SIZE + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| Error::ApiResponse(serde_json::json!({"error": "Zstd error", "details": e.to_string()})))?;
+        if buf.len() > MAX_DECOMPRESSED_SIZE {
+            return Err(Error::ApiResponse(serde_json::json!({"error": "Zstd error", "details": "Decompressed payload exceeds 5 MiB limit"})));
+        }
+        decompressed = buf;
+        &decompressed
+    } else if comp_flag != 0 {
+        decompressed = lz4_flex::block::decompress(payload_buf, MAX_DECOMPRESSED_SIZE)
             .map_err(|e| Error::ApiResponse(serde_json::json!({"error": "LZ4 error", "details": e.to_string()})))?;
         &decompressed
     } else {
@@ -427,5 +467,64 @@ impl TransportReader for MobileReader {
             .map_err(|e| Error::ConnectionFailed(format!("Payload read err: {}", e)))?;
 
         decode_binary_payload(ver, cmd, seq, opcode, comp_flag, &payload_buf).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Identity;
+
+    #[test]
+    fn encode_null_payload_produces_zero_length_frame() {
+        let req = Request {
+            ver: 10,
+            cmd: 1,
+            seq: 42,
+            opcode: 1,
+            payload: JsonValue::Null,
+        };
+        let frame = encode_binary_frame(&req).expect("encode");
+        assert_eq!(frame.len(), 10);
+        assert_eq!(&frame[6..10], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn encode_and_decode_lz4_compressed_frame() {
+        let large_text = "hello_max_protocol_".repeat(20);
+        let req = Request {
+            ver: 10,
+            cmd: 0,
+            seq: 7,
+            opcode: 64,
+            payload: serde_json::json!({ "text": large_text }),
+        };
+        let frame = encode_binary_frame(&req).expect("encode");
+        let packed_len = u32::from_be_bytes([frame[6], frame[7], frame[8], frame[9]]);
+        let comp_flag = packed_len >> 24;
+        assert!(comp_flag > 0 && comp_flag < 0xFF);
+        let resp = decode_binary_payload(10, 1, 7, 64, comp_flag, &frame[10..]).expect("decode");
+        assert_eq!(resp.payload["text"], large_text);
+    }
+
+    #[test]
+    fn decode_zstd_compressed_frame() {
+        let mp = json_to_msgpack(&serde_json::json!({ "ok": true, "msg": "zstd_test" }));
+        let mut raw = Vec::new();
+        rmpv::encode::write_value(&mut raw, &mp).expect("msgpack");
+        let compressed = zstd::stream::encode_all(&raw[..], 3).expect("zstd");
+        let resp = decode_binary_payload(10, 1, 9, 49, 0xFF, &compressed).expect("decode zstd");
+        assert_eq!(resp.payload["ok"], true);
+        assert_eq!(resp.payload["msg"], "zstd_test");
+    }
+
+    #[test]
+    fn mobile_identity_matches_android_format() {
+        let id = Identity::generate_mobile();
+        assert_eq!(id.device_id.len(), 16);
+        assert!(id.device_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(id.a_id.as_deref().map(str::len), Some(36));
+        assert_eq!(id.user_agent.push_device_type.as_deref(), Some("GCM"));
+        assert_eq!(id.mt_instance.len(), 36);
     }
 }
