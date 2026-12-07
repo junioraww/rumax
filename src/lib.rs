@@ -904,7 +904,11 @@ impl MaxClient {
         if expected_generation.is_none() {
             let hook_opt = self.state.lock().await.remote_call_hook.clone();
             if let Some(hook) = hook_opt {
-                return hook(opcode, payload, cmd).await;
+                let response = hook(opcode, payload, cmd).await?;
+                if response.cmd == 3 || response.payload.get("error").is_some() {
+                    return Err(Error::ApiResponse(response.payload));
+                }
+                return Ok(response);
             }
         }
 
