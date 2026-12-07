@@ -94,9 +94,17 @@ impl MaxClient {
         &self,
         user_id: u64,
         session_id: i64,
-        _is_vpn: Option<bool>,
         interactive: bool,
     ) -> TelemetryEvent {
+        let mut properties = serde_json::Map::from_iter([
+            ("connection_type".to_string(), json!(2)),
+            ("vpn".to_string(), json!(0)),
+            ("class".to_string(), json!(2)),
+            ("warm_start".to_string(), json!(1)),
+        ]);
+        if !interactive {
+            properties.insert("background".to_string(), json!(1));
+        }
         TelemetryEvent {
             time: Self::now_ms(),
             user_id,
@@ -104,13 +112,7 @@ impl MaxClient {
             event: "login".to_string(),
             session_id,
             params: json!({
-                "properties": {
-                    "connection_type": 2,
-                    "vpn": 0,
-                    "class": 2,
-                    "background": if interactive { 0 } else { 1 },
-                    "warm_start": 1,
-                },
+                "properties": properties,
                 "errorType": 100,
             }),
         }
@@ -264,13 +266,12 @@ impl MaxClient {
                      _ = shutdown_rx.recv() => return,
             }
 
-            let (user_id, mut session_id, still_interactive, is_vpn) = {
+            let (user_id, mut session_id, still_interactive) = {
                 let state = client.state.lock().await;
                 (
                     state.user_id.unwrap_or(0),
                     state.session_id,
                     state.interactive,
-                    state.is_vpn,
                 )
             };
 
@@ -279,7 +280,6 @@ impl MaxClient {
                     .send_events(vec![client.build_login_event(
                         user_id,
                         session_id,
-                        is_vpn,
                         still_interactive,
                     )])
                     .await;

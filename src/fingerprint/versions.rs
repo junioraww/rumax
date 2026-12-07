@@ -9,7 +9,6 @@ type VersionsMap = HashMap<String, ApkBuildFingerprint>;
 #[derive(Clone)]
 pub struct VersionDataProvider {
     cache: Arc<RwLock<VersionsMap>>,
-    http_client: reqwest::Client,
     local_path: String,
 }
 
@@ -30,17 +29,21 @@ impl VersionDataProvider {
             .unwrap_or_default();
         Self {
             cache: Arc::new(RwLock::new(initial_cache)),
-            http_client: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .user_agent(crate::constants::Constants::OKHTTP_USER_AGENT)
-            .build()
-            .unwrap(),
             local_path: "./assets/mobile_versions.json".to_string(),
         }
     }
 
-    async fn fetch_remote(&self, url: &str) -> Option<VersionsMap> {
-        let resp = self.http_client.get(url).send().await.ok()?;
+    async fn fetch_remote(&self, url: &str, http_client: &reqwest::Client) -> Option<VersionsMap> {
+        let resp = http_client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(5))
+            .header(
+                reqwest::header::USER_AGENT,
+                crate::constants::Constants::OKHTTP_USER_AGENT,
+            )
+            .send()
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -59,7 +62,11 @@ impl VersionDataProvider {
         }
     }
 
-    pub async fn get_version(&self, version: &str) -> Option<ApkBuildFingerprint> {
+    pub async fn get_version(
+        &self,
+        version: &str,
+        http_client: &reqwest::Client,
+    ) -> Option<ApkBuildFingerprint> {
         {
             let cache = self.cache.read().await;
             if let Some(data) = cache.get(version) {
@@ -76,7 +83,7 @@ impl VersionDataProvider {
         }
 
         const GITHUB_URL: &str = "https://raw.githubusercontent.com/junioraww/rumax/refs/heads/main/assets/mobile_versions.json";
-        if let Some(map) = self.fetch_remote(GITHUB_URL).await {
+        if let Some(map) = self.fetch_remote(GITHUB_URL, http_client).await {
             let found = map.get(version).cloned();
             self.merge_into_cache(map).await;
             if let Some(data) = found {
@@ -85,7 +92,7 @@ impl VersionDataProvider {
         }
 
         const PYMAX_URL: &str = "https://hashes.pymax.org/versions.json";
-        if let Some(map) = self.fetch_remote(PYMAX_URL).await {
+        if let Some(map) = self.fetch_remote(PYMAX_URL, http_client).await {
             let found = map.get(version).cloned();
             self.merge_into_cache(map).await;
             if let Some(data) = found {

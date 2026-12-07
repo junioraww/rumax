@@ -14,11 +14,7 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot, Mutex as TokioMutex},
     time::timeout,
 };
-use yawc::{CompressionLevel, HttpRequestBuilder, Options, WebSocket};
 use rustls::crypto::aws_lc_rs;
-use url::Url;
-use rustls_pki_types::ServerName;
-use tokio_rustls::TlsConnector;
 
 pub fn ensure_tls_provider() {
     let _ = aws_lc_rs::default_provider().install_default();
@@ -149,7 +145,7 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     http_client_builder_for(proxy.as_ref())
 }
 
-fn build_safe_http_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
+pub fn build_safe_http_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
     match builder.build() {
         Ok(client) => client,
         Err(e) => {
@@ -559,50 +555,15 @@ impl MaxClient {
                             .filter(|s| HeaderValue::from_str(s).is_ok())
                     })
                     .unwrap_or(Constants::WEB_USER_AGENT);
-                let req_builder = HttpRequestBuilder::new()
-                    .header("Origin", HeaderValue::from_static(Constants::ORIGIN_HEADER))
-                    .header("User-Agent", HeaderValue::from_str(ws_ua).unwrap_or_else(|_| HeaderValue::from_static(Constants::WEB_USER_AGENT)));
-
-                let ws_url = Url::parse(Constants::WEBSOCKET_URI)
-                    .map_err(|e| Error::ConnectionFailed(e.to_string()))?;
-                let ws_options = Options::default().with_compression_level(CompressionLevel::fast());
-
-                let host = ws_url
-                    .host_str()
-                    .ok_or_else(|| Error::ConnectionFailed("No host in WEBSOCKET_URI".into()))?
-                    .to_string();
-                let port = ws_url.port_or_known_default().unwrap_or(443);
-                let is_ws = ws_url.scheme() == "ws";
-
-                let tcp = transport::proxy::open_proxied_stream(proxy.as_ref(), &host, port).await?;
-
-                let ws = if is_ws {
-                    WebSocket::handshake_with_request(ws_url, tcp, ws_options, req_builder)
-                        .await
-                        .map_err(|e| Error::ConnectionFailed(e.to_string()))?
-                } else {
-                    let ca_path = custom_ca_path.clone();
-                    let tls_config = tokio::task::spawn_blocking(move || {
-                        transport::mobile::create_tls_config(
-                            use_custom_ca,
-                            ca_path.as_deref(),
-                        )
-                    })
-                    .await
-                    .map_err(|e| Error::ConnectionFailed(format!("TLS config task error: {}", e)))?
-                    .map_err(|e| Error::ConnectionFailed(format!("TLS config error: {}", e)))?;
-
-                    let connector = TlsConnector::from(Arc::new(tls_config));
-                    let domain = ServerName::try_from(host)
-                        .map_err(|_| Error::ConnectionFailed("Invalid DNS name".into()))?;
-
-                    let tls_stream = connector.connect(domain, tcp).await
-                        .map_err(|e| Error::ConnectionFailed(format!("WebSocket TLS Error: {}", e)))?;
-
-                    WebSocket::handshake_with_request(ws_url, tls_stream, ws_options, req_builder)
-                        .await
-                        .map_err(|e| Error::ConnectionFailed(e.to_string()))?
-                };
+                let ws = transport::web::connect_proxied_websocket(
+                    Constants::WEBSOCKET_URI,
+                    proxy.as_ref(),
+                    Some(ws_ua),
+                    Some(Constants::ORIGIN_HEADER),
+                    use_custom_ca,
+                    custom_ca_path.as_deref(),
+                )
+                .await?;
 
                 info!("WebSocket подключен.");
                 let transport = WebTransport::new(ws);
