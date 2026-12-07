@@ -176,6 +176,7 @@ impl MobileTransport {
 }
 
 pub(crate) fn create_tls_config(use_custom_ca: bool, cert_path: Option<&str>) -> Result<ClientConfig, String> {
+    crate::ensure_tls_provider();
     let mut root_store = RootCertStore::empty();
 
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
