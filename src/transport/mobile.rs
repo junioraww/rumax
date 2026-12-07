@@ -169,6 +169,10 @@ impl MobileTransport {
 
         Ok(Self { stream: MobileStream::Tls(tls_stream) })
     }
+
+    pub fn into_stream(self) -> MobileStream {
+        self.stream
+    }
 }
 
 pub(crate) fn create_tls_config(use_custom_ca: bool, cert_path: Option<&str>) -> Result<ClientConfig, String> {

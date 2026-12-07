@@ -92,6 +92,7 @@ where
 
 impl MaxClient {
     async fn generate_mobile_fingerprint(
+        &self,
         identity: &crate::models::Identity,
         calls_seed: Option<i64>,
         version_provider: &crate::fingerprint::VersionDataProvider,
@@ -111,10 +112,14 @@ impl MaxClient {
             &identity.user_agent.app_version
         };
 
-        let version_data = version_provider.get_version(app_ver).await.ok_or_else(|| {
-            error!("Version {} not found", app_ver);
-            Error::ConnectionFailed(format!("Version {} not found", app_ver))
-        })?;
+        let http_client = self.http_client().await;
+        let version_data = version_provider
+            .get_version(app_ver, &http_client)
+            .await
+            .ok_or_else(|| {
+                error!("Version {} not found", app_ver);
+                Error::ConnectionFailed(format!("Version {} not found", app_ver))
+            })?;
 
         let arch = identity.user_agent.arch.as_deref().unwrap_or("arm64-v8a");
         debug!(
@@ -156,7 +161,7 @@ impl MaxClient {
         }
 
         let identity = identity.unwrap();
-        let mode = Self::generate_mobile_fingerprint(&identity, calls_seed, &version_provider).await?;
+        let mode = self.generate_mobile_fingerprint(&identity, calls_seed, &version_provider).await?;
 
         let mut payload = json!({
             "phone": phone,
@@ -327,7 +332,7 @@ impl MaxClient {
 
         let is_web = identity.user_agent.device_type.eq_ignore_ascii_case("web");
         let chat_cache_fingerprint =
-            Self::generate_mobile_fingerprint(&identity, calls_seed, &version_provider).await?;
+            self.generate_mobile_fingerprint(&identity, calls_seed, &version_provider).await?;
 
         let payload = if is_web {
             json!({
