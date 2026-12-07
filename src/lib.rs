@@ -145,7 +145,11 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     http_client_builder_for(proxy.as_ref())
 }
 
+/// Builds a `reqwest::Client` from the given builder, ensuring the default rustls
+/// `CryptoProvider` is installed first. Callers building a `reqwest::Client`
+/// directly with rustls outside this helper must call [`ensure_tls_provider`] first.
 pub fn build_safe_http_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
+    ensure_tls_provider();
     match builder.build() {
         Ok(client) => client,
         Err(e) => {
@@ -904,7 +908,11 @@ impl MaxClient {
         if expected_generation.is_none() {
             let hook_opt = self.state.lock().await.remote_call_hook.clone();
             if let Some(hook) = hook_opt {
-                return hook(opcode, payload, cmd).await;
+                let response = hook(opcode, payload, cmd).await?;
+                if response.cmd == 3 || response.payload.get("error").is_some() {
+                    return Err(Error::ApiResponse(response.payload));
+                }
+                return Ok(response);
             }
         }
 

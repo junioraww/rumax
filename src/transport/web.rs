@@ -71,7 +71,12 @@ pub async fn connect_proxied_websocket(
         .map_err(|e| Error::ConnectionFailed(format!("TLS config error: {}", e)))?;
 
         let connector = TlsConnector::from(Arc::new(tls_config));
-        let domain = ServerName::try_from(host)
+        let clean_host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&host)
+            .to_string();
+        let domain = ServerName::try_from(clean_host)
             .map_err(|_| Error::ConnectionFailed("Invalid DNS name".into()))?;
 
         let tls_stream = connector
