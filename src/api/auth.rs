@@ -454,6 +454,11 @@ impl MaxClient {
                             }
                             login2_response_opt = Some(login2_response);
                         }
+                        Err(Error::ApiResponse(ref payload))
+                            if payload.get("error").and_then(|v| v.as_str()) == Some("proto.state") =>
+                        {
+                            return Err(Error::ConnectionClosed("proto.state".to_string()));
+                        }
                         Err(error @ Error::ApiResponse(_)) => {
                             warn!("LOGIN2 rejected after successful LOGIN: {error}");
                         }
