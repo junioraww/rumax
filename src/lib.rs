@@ -14,11 +14,11 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot, Mutex as TokioMutex},
     time::timeout,
 };
-use yawc::{CompressionLevel, HttpRequestBuilder, Options, WebSocket};
-use rustls::crypto::ring;
-use url::Url;
-use rustls_pki_types::ServerName;
-use tokio_rustls::TlsConnector;
+use rustls::crypto::aws_lc_rs;
+
+pub fn ensure_tls_provider() {
+    let _ = aws_lc_rs::default_provider().install_default();
+}
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_PROXY_VERSION: AtomicU64 = AtomicU64::new(1);
@@ -95,6 +95,7 @@ pub fn reset_shared_http_client() {
 }
 
 pub fn http_client_builder_for(proxy_cfg: Option<&ProxyConfig>) -> reqwest::ClientBuilder {
+    ensure_tls_provider();
     let mut builder = reqwest::Client::builder()
         .user_agent(Constants::WEB_USER_AGENT);
     if let Ok(cert) = reqwest::Certificate::from_pem(MINTSIFRY_ROOT_CA) {
@@ -144,7 +145,7 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     http_client_builder_for(proxy.as_ref())
 }
 
-fn build_safe_http_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
+pub fn build_safe_http_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
     match builder.build() {
         Ok(client) => client,
         Err(e) => {
@@ -187,6 +188,16 @@ struct WriteCommand {
     done: oneshot::Sender<ClientResult<()>>,
 }
 
+pub type RemoteCallHook = Arc<
+    dyn Fn(
+            u16,
+            Value,
+            u8,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClientResult<Response>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct ClientState {
     writer_tx: Option<mpsc::Sender<WriteCommand>>,
     seq: u64,
@@ -220,6 +231,7 @@ struct ClientState {
     http_client_generation: u64,
     http_client_proxy_version: u64,
     is_vpn: Option<bool>,
+    remote_call_hook: Option<RemoteCallHook>,
 }
 
 pub enum ClientMode {
@@ -235,6 +247,7 @@ pub struct MaxClient {
 
 impl MaxClient {
     pub fn new() -> Self {
+        ensure_tls_provider();
         let (shutdown_tx, _) = broadcast::channel(1);
         let (event_tx, _) = broadcast::channel(64);
         MaxClient {
@@ -270,6 +283,7 @@ impl MaxClient {
                 http_client_generation: 0,
                 http_client_proxy_version: 0,
                 is_vpn: None,
+                remote_call_hook: None,
             })),
             event_tx,
         }
@@ -352,6 +366,18 @@ impl MaxClient {
 
     pub async fn set_presence(&self, online: bool) {
         self.state.lock().await.interactive = online;
+    }
+
+    pub async fn set_remote_call_hook(&self, hook: Option<RemoteCallHook>) {
+        self.state.lock().await.remote_call_hook = hook;
+    }
+
+    pub fn with_remote_call_hook(hook: RemoteCallHook) -> Self {
+        let client = Self::new();
+        if let Ok(mut state) = client.state.try_lock() {
+            state.remote_call_hook = Some(hook);
+        }
+        client
     }
 
     pub async fn get_token(&self) -> Option<String> {
@@ -481,7 +507,7 @@ impl MaxClient {
     }
     
     pub async fn connect(&self, identity: Identity, is_mobile: bool) -> ClientResult<Response> {
-        let _ = ring::default_provider().install_default();
+        ensure_tls_provider();
 
         let is_web_identity = identity.user_agent.device_type.eq_ignore_ascii_case("web");
         if !is_mobile && !is_web_identity {
@@ -529,50 +555,15 @@ impl MaxClient {
                             .filter(|s| HeaderValue::from_str(s).is_ok())
                     })
                     .unwrap_or(Constants::WEB_USER_AGENT);
-                let req_builder = HttpRequestBuilder::new()
-                    .header("Origin", HeaderValue::from_static(Constants::ORIGIN_HEADER))
-                    .header("User-Agent", HeaderValue::from_str(ws_ua).unwrap_or_else(|_| HeaderValue::from_static(Constants::WEB_USER_AGENT)));
-
-                let ws_url = Url::parse(Constants::WEBSOCKET_URI)
-                    .map_err(|e| Error::ConnectionFailed(e.to_string()))?;
-                let ws_options = Options::default().with_compression_level(CompressionLevel::fast());
-
-                let host = ws_url
-                    .host_str()
-                    .ok_or_else(|| Error::ConnectionFailed("No host in WEBSOCKET_URI".into()))?
-                    .to_string();
-                let port = ws_url.port_or_known_default().unwrap_or(443);
-                let is_ws = ws_url.scheme() == "ws";
-
-                let tcp = transport::proxy::open_proxied_stream(proxy.as_ref(), &host, port).await?;
-
-                let ws = if is_ws {
-                    WebSocket::handshake_with_request(ws_url, tcp, ws_options, req_builder)
-                        .await
-                        .map_err(|e| Error::ConnectionFailed(e.to_string()))?
-                } else {
-                    let ca_path = custom_ca_path.clone();
-                    let tls_config = tokio::task::spawn_blocking(move || {
-                        transport::mobile::create_tls_config(
-                            use_custom_ca,
-                            ca_path.as_deref(),
-                        )
-                    })
-                    .await
-                    .map_err(|e| Error::ConnectionFailed(format!("TLS config task error: {}", e)))?
-                    .map_err(|e| Error::ConnectionFailed(format!("TLS config error: {}", e)))?;
-
-                    let connector = TlsConnector::from(Arc::new(tls_config));
-                    let domain = ServerName::try_from(host)
-                        .map_err(|_| Error::ConnectionFailed("Invalid DNS name".into()))?;
-
-                    let tls_stream = connector.connect(domain, tcp).await
-                        .map_err(|e| Error::ConnectionFailed(format!("WebSocket TLS Error: {}", e)))?;
-
-                    WebSocket::handshake_with_request(ws_url, tls_stream, ws_options, req_builder)
-                        .await
-                        .map_err(|e| Error::ConnectionFailed(e.to_string()))?
-                };
+                let ws = transport::web::connect_proxied_websocket(
+                    Constants::WEBSOCKET_URI,
+                    proxy.as_ref(),
+                    Some(ws_ua),
+                    Some(Constants::ORIGIN_HEADER),
+                    use_custom_ca,
+                    custom_ca_path.as_deref(),
+                )
+                .await?;
 
                 info!("WebSocket подключен.");
                 let transport = WebTransport::new(ws);
@@ -910,6 +901,17 @@ impl MaxClient {
             }
         }
 
+        if expected_generation.is_none() {
+            let hook_opt = self.state.lock().await.remote_call_hook.clone();
+            if let Some(hook) = hook_opt {
+                let response = hook(opcode, payload, cmd).await?;
+                if response.cmd == 3 || response.payload.get("error").is_some() {
+                    return Err(Error::ApiResponse(response.payload));
+                }
+                return Ok(response);
+            }
+        }
+
         let (tx, rx) = oneshot::channel();
         
         let (request, generation, mut pending_guard) = {
@@ -969,7 +971,11 @@ impl MaxClient {
             Ok(Ok(Ok(response))) => {
                 pending_guard.active = false;
                 trace!("Получен ответ для seq: {}", response.seq);
-                if response.payload.get("error").is_some() {
+                if response.cmd == 3 || response.payload.get("error").is_some() {
+                    if response.payload.get("error").and_then(|v| v.as_str()) == Some("proto.state") {
+                        warn!("Сервер вернул proto.state (seq={}); сброс соединения", response.seq);
+                        self.invalidate_connection(generation, "proto.state").await;
+                    }
                     Err(Error::ApiResponse(response.payload))
                 } else {
                     Ok(response)
@@ -996,21 +1002,34 @@ impl MaxClient {
             return None;
         }
         let payload = match resp.opcode {
-            1 => json!({}),
+            1 => Value::Null,
             128 => {
+                let as_num = |v: &Value| -> Value {
+                    if let Some(s) = v.as_str() {
+                        if let Ok(n) = s.parse::<i64>() {
+                            return Value::from(n);
+                        }
+                        if let Ok(n) = s.parse::<u64>() {
+                            return Value::from(n);
+                        }
+                    }
+                    v.clone()
+                };
                 let chat_id = resp.payload.get("chatId")?;
                 let msg = resp.payload.get("message")?;
                 let msg_id = msg.get("id")?;
                 let mut map = serde_json::Map::new();
-                map.insert("chatId".to_string(), chat_id.clone());
-                map.insert("messageId".to_string(), msg_id.clone());
-                if let Some(post_id) = resp.payload.get("postId").filter(|v| v.as_i64().unwrap_or(0) != 0) {
-                    map.insert("postId".to_string(), post_id.clone());
+                map.insert("chatId".to_string(), as_num(chat_id));
+                map.insert("messageId".to_string(), as_num(msg_id));
+                if let Some(post_id) = resp.payload.get("postId").filter(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                        .unwrap_or(0)
+                        != 0
+                }) {
+                    map.insert("postId".to_string(), as_num(post_id));
                 }
-                if msg.get("type").and_then(|v| v.as_str()) == Some("GROUP")
-                    || resp.payload.pointer("/chat/type").and_then(|v| v.as_str()) == Some("CHAT")
-                    || chat_id.as_i64().map(|id| id < 0).unwrap_or(false)
-                {
+                if msg.get("type").and_then(|v| v.as_str()) == Some("GROUP") {
                     map.insert("chatType".to_string(), json!("GROUP_CHAT"));
                 }
                 Value::Object(map)
@@ -1044,7 +1063,11 @@ impl MaxClient {
     ) {
         loop {
             tokio::select! {
-                msg_result = reader.next_message() => {
+                read_res = timeout(Duration::from_secs(75), reader.next_message()) => {
+                    let msg_result = match read_res {
+                        Ok(r) => r,
+                        Err(_) => Err(Error::ConnectionClosed("Read timeout (75s)".to_string())),
+                    };
                     match msg_result {
                         Ok(Some(resp)) => {
                             let seq = resp.seq;
@@ -1060,32 +1083,61 @@ impl MaxClient {
                                 }));
                                 let _ = sender.send(Ok(resp));
                             } else {
-                                let state_guard = state.lock().await;
-                                if state_guard.generation == generation && state_guard.writer_tx.is_some() {
-                                    if let (Some(tx), Some(ack_req)) = (state_guard.writer_tx.clone(), Self::build_push_ack(&resp)) {
-                                        let (done_tx, done_rx) = oneshot::channel();
-                                        let cmd = WriteCommand {
-                                            request: ack_req,
-                                            generation,
-                                            done: done_tx,
-                                        };
-                                        match tx.try_send(cmd) {
-                                            Ok(()) => {
-                                                tokio::spawn(async move {
-                                                    let _ = done_rx.await;
-                                                });
+                                let is_reconnect = resp.cmd == 0 && resp.opcode == 3;
+                                let mut should_break_reconnect = false;
+                                {
+                                    let mut state_guard = state.lock().await;
+                                    if state_guard.generation == generation && state_guard.writer_tx.is_some() {
+                                        if is_reconnect {
+                                            if let Some(redirect) = resp.payload.get("redirectHost").and_then(|v| v.as_str()) {
+                                                let mut parts = redirect.splitn(2, ':');
+                                                if let Some(host) = parts.next().filter(|h| !h.is_empty()) {
+                                                    state_guard.mobile_host = host.to_string();
+                                                    if let Some(port) = parts.next().and_then(|p| p.parse::<u16>().ok()) {
+                                                        state_guard.mobile_port = port;
+                                                    }
+                                                }
                                             }
-                                            Err(e) => {
-                                                warn!("Не удалось поставить ACK (opcode={}) в очередь записи: {}", resp.opcode, e);
+                                            let _ = event_sender.send(json!({
+                                                "type": "rx",
+                                                "response": resp
+                                            }));
+                                            Self::close_generation_state(&mut state_guard, &event_sender, generation);
+                                            should_break_reconnect = true;
+                                        } else {
+                                            if let (Some(tx), Some(ack_req)) = (state_guard.writer_tx.clone(), Self::build_push_ack(&resp)) {
+                                                let (done_tx, done_rx) = oneshot::channel();
+                                                let cmd = WriteCommand {
+                                                    request: ack_req,
+                                                    generation,
+                                                    done: done_tx,
+                                                };
+                                                match tx.try_send(cmd) {
+                                                    Ok(()) => {
+                                                        tokio::spawn(async move {
+                                                            let _ = done_rx.await;
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        warn!("Не удалось поставить ACK (opcode={}) в очередь записи: {}", resp.opcode, e);
+                                                    }
+                                                }
                                             }
+                                            let _ = event_sender.send(json!({
+                                                "type": "rx",
+                                                "response": resp
+                                            }));
                                         }
+                                    } else {
+                                        debug!("Пропускаем устаревший ответ как rx для старого поколения {}", generation);
                                     }
-                                    let _ = event_sender.send(json!({
-                                        "type": "rx",
-                                        "response": resp
-                                    }));
-                                } else {
-                                    debug!("Пропускаем устаревший ответ как rx для старого поколения {}", generation);
+                                }
+                                if should_break_reconnect {
+                                    let mut pending_guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                                    for (_, sender) in pending_guard.drain() {
+                                        let _ = sender.send(Err(Error::ConnectionClosed("RECONNECT requested by server".to_string())));
+                                    }
+                                    break;
                                 }
                             }
                         },

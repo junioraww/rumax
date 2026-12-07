@@ -90,7 +90,21 @@ impl MaxClient {
         }
     }
 
-    fn build_login_event(&self, user_id: u64, session_id: i64) -> TelemetryEvent {
+    fn build_login_event(
+        &self,
+        user_id: u64,
+        session_id: i64,
+        interactive: bool,
+    ) -> TelemetryEvent {
+        let mut properties = serde_json::Map::from_iter([
+            ("connection_type".to_string(), json!(2)),
+            ("vpn".to_string(), json!(0)),
+            ("class".to_string(), json!(2)),
+            ("warm_start".to_string(), json!(1)),
+        ]);
+        if !interactive {
+            properties.insert("background".to_string(), json!(1));
+        }
         TelemetryEvent {
             time: Self::now_ms(),
             user_id,
@@ -98,13 +112,7 @@ impl MaxClient {
             event: "login".to_string(),
             session_id,
             params: json!({
-                "properties": {
-                    "connection_type": 2,
-                    "vpn": 0,
-                    "class": 2,
-                    "background": 1,
-                    "warm_start": 1,
-                },
+                "properties": properties,
                 "errorType": 100,
             }),
         }
@@ -238,8 +246,11 @@ impl MaxClient {
             info!("Задача телеметрии ожидает подключения...");
 
             loop {
-                let has_user_id = client.state.lock().await.user_id.is_some();
-                if client.is_connected().await && has_user_id {
+                let (has_user_id, is_interactive) = {
+                    let state = client.state.lock().await;
+                    (state.user_id.is_some(), state.interactive)
+                };
+                if client.is_connected().await && has_user_id && is_interactive {
                     break;
                 }
                 tokio::select! {
@@ -255,15 +266,36 @@ impl MaxClient {
                      _ = shutdown_rx.recv() => return,
             }
 
-            let (user_id, mut session_id) = {
+            let (user_id, mut session_id, still_interactive) = {
                 let state = client.state.lock().await;
-                (state.user_id.unwrap_or(0), state.session_id)
+                (
+                    state.user_id.unwrap_or(0),
+                    state.session_id,
+                    state.interactive,
+                )
             };
 
-            client.send_events(vec![client.build_login_event(user_id, session_id)]).await;
+            if still_interactive {
+                client
+                    .send_events(vec![client.build_login_event(
+                        user_id,
+                        session_id,
+                        still_interactive,
+                    )])
+                    .await;
+            }
             let mut last_nav_time = Self::now_ms();
 
             loop {
+                let is_interactive = client.state.lock().await.interactive;
+                if !is_interactive {
+                    tokio::select! {
+                        _ = sleep(Duration::from_secs(5)) => {},
+                        _ = shutdown_rx.recv() => return,
+                    }
+                    continue;
+                }
+
                 session_id += 1;
                 {
                     let mut state = client.state.lock().await;
@@ -340,7 +372,9 @@ impl MaxClient {
                     client.state.lock().await.planner.reset_to_background();
                 }
 
-                client.send_events(session_events).await;
+                if client.state.lock().await.interactive {
+                    client.send_events(session_events).await;
+                }
 
                 debug!("Сессия завершена, ожидание session_idle_delay");
                 tokio::select! {

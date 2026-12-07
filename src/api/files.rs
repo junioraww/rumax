@@ -267,7 +267,7 @@ impl MaxClient {
             .post(upload_url)
             .timeout(Duration::from_secs(600))
             .header("Content-Type", "application/octet-stream")
-            .header("Content-Disposition", format!("attachment; filename=\"{encoded_filename}\""))
+            .header("Content-Disposition", format!("attachment; filename={encoded_filename}"))
             .header("Content-Length", file_size.to_string())
             .header("Content-Range", format!("bytes 0-{}/{}", file_size.saturating_sub(1), file_size))
             .body(body)
