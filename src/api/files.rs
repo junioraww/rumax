@@ -88,40 +88,25 @@ impl MaxClient {
         file_name: String,
         mime: Option<String>,
     ) -> Value {
-        let ext = file_name
-        .split('.')
-        .last()
-        .map(|e| e.to_lowercase());
-
-        let mime = if let Some(m) = mime {
-            m
-        } else if let Some(ext) = ext {
-            match ext.as_str() {
-                "jpg" | "jpeg" => "image/jpeg".to_string(),
-                "png" => "image/png".to_string(),
-                "webp" => "image/webp".to_string(),
-                _ => {
-                    return json!({ "error": "Unsupported file extension" });
-                }
-            }
-        } else {
-            return json!({ "error": "Failed to determine MIME type" });
-        };
-
         let mut file_bytes = Vec::new();
-        if let Err(_) = file.read_to_end(&mut file_bytes).await {
+        if file.read_to_end(&mut file_bytes).await.is_err() {
             return json!({ "error": "Failed to read photo" });
         }
+        if file_bytes.is_empty() {
+            return json!({ "error": "Empty file" });
+        }
 
-        let ext = mime.split('/').last().unwrap_or("jpg");
+        let resolved_mime = resolve_image_mime(&file_bytes, &file_name, mime.as_deref());
+        let ext = image_extension_for_mime(&resolved_mime);
 
-        let form = multipart::Form::new().part(
-            "file",
-            multipart::Part::bytes(file_bytes)
+        let part = match multipart::Part::bytes(file_bytes)
             .file_name(format!("image.{}", ext))
-            .mime_str(&mime)
-            .unwrap(),
-        );
+            .mime_str(&resolved_mime)
+        {
+            Ok(p) => p,
+            Err(e) => return json!({ "error": format!("Invalid MIME type: {}", e) }),
+        };
+        let form = multipart::Form::new().part("file", part);
 
         let client = self.http_client().await;
         let response = match client.post(upload_url)
@@ -300,4 +285,180 @@ fn encode_upload_filename(filename: &str) -> String {
         }
     }
     encoded
+}
+
+fn image_extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/heic" => "heic",
+        "image/heic-sequence" => "heics",
+        "image/heif" => "heif",
+        "image/heif-sequence" => "heifs",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        "image/tiff" | "image/x-tiff" => "tiff",
+        "image/svg+xml" => "svg",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "image/jxl" => "jxl",
+        "image/apng" => "apng",
+        _ => "jpg",
+    }
+}
+
+fn normalized_image_hint(hint: Option<&str>) -> Option<String> {
+    let trimmed = hint.map(str::trim).filter(|m| !m.is_empty())?;
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("image/") && lower != "image/*" {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn detect_isobmff_image_mime(bytes: &[u8], hint: Option<&str>) -> Option<String> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 12 {
+        return None;
+    }
+    let box_end = box_size.min(bytes.len());
+    let major = &bytes[8..12];
+    let compat_bytes = if box_end >= 16 { &bytes[16..box_end] } else { &[] };
+    let mut brands = std::iter::once(major).chain(compat_bytes.chunks_exact(4));
+
+    let mut has_avif = false;
+    let mut has_heic = false;
+    let mut has_heic_seq = false;
+    let mut has_heif_seq = false;
+    let mut has_mif1 = false;
+
+    for b in &mut brands {
+        match b {
+            b"avif" | b"avis" => has_avif = true,
+            b"heic" | b"heix" | b"heim" | b"heis" => has_heic = true,
+            b"hevc" | b"hevx" | b"hevm" | b"hevs" => has_heic_seq = true,
+            b"msf1" => has_heif_seq = true,
+            b"mif1" => has_mif1 = true,
+            _ => {}
+        }
+    }
+
+    if has_avif {
+        return Some("image/avif".to_string());
+    }
+    if has_heic {
+        return Some("image/heic".to_string());
+    }
+    if has_heic_seq {
+        return Some("image/heic-sequence".to_string());
+    }
+    if has_heif_seq {
+        return Some("image/heif-sequence".to_string());
+    }
+    if has_mif1 {
+        return Some(normalized_image_hint(hint).unwrap_or_else(|| "image/heif".to_string()));
+    }
+    None
+}
+
+fn resolve_image_mime(bytes: &[u8], file_name: &str, hint: Option<&str>) -> String {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif".to_string();
+    }
+    if let Some(mime) = detect_isobmff_image_mime(bytes, hint) {
+        return mime;
+    }
+    if bytes.starts_with(b"BM") {
+        return "image/bmp".to_string();
+    }
+
+    if let Some(lower) = normalized_image_hint(hint) {
+        return lower;
+    }
+
+    if let Some(ext) = file_name.rsplit('.').next().map(|e| e.to_lowercase()) {
+        match ext.as_str() {
+            "jpg" | "jpeg" => return "image/jpeg".to_string(),
+            "png" => return "image/png".to_string(),
+            "webp" => return "image/webp".to_string(),
+            "gif" => return "image/gif".to_string(),
+            "heic" => return "image/heic".to_string(),
+            "heif" => return "image/heif".to_string(),
+            "avif" => return "image/avif".to_string(),
+            "bmp" => return "image/bmp".to_string(),
+            "tif" | "tiff" => return "image/tiff".to_string(),
+            _ => {}
+        }
+    }
+
+    "image/jpeg".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ftyp(major: &[u8; 4], compat: &[&[u8; 4]]) -> Vec<u8> {
+        let size = (16 + compat.len() * 4) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(b"ftyp");
+        out.extend_from_slice(major);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        for b in compat {
+            out.extend_from_slice(*b);
+        }
+        out
+    }
+
+    #[test]
+    fn tiff_hint_keeps_tiff_extension() {
+        let resolved = resolve_image_mime(b"II*\x00", "scan.tiff", Some("image/tiff"));
+        assert_eq!(resolved, "image/tiff");
+        assert_eq!(image_extension_for_mime(&resolved), "tiff");
+    }
+
+    #[test]
+    fn isobmff_distinguishes_structural_and_codec_brands() {
+        let mif1_only = make_ftyp(b"mif1", &[b"mif1"]);
+        assert_eq!(
+            resolve_image_mime(&mif1_only, "img.heif", Some("image/heif")),
+            "image/heif"
+        );
+        assert_eq!(resolve_image_mime(&mif1_only, "img.heif", None), "image/heif");
+
+        let mif1_heic = make_ftyp(b"mif1", &[b"mif1", b"heic"]);
+        assert_eq!(
+            resolve_image_mime(&mif1_heic, "img.heic", Some("image/heif")),
+            "image/heic"
+        );
+
+        let mif1_avif = make_ftyp(b"mif1", &[b"mif1", b"avif"]);
+        assert_eq!(resolve_image_mime(&mif1_avif, "img.avif", None), "image/avif");
+
+        let hevc_seq = make_ftyp(b"hevc", &[b"msf1", b"hevc"]);
+        assert_eq!(
+            resolve_image_mime(&hevc_seq, "burst.heics", None),
+            "image/heic-sequence"
+        );
+
+        let msf1_seq = make_ftyp(b"msf1", &[b"msf1"]);
+        assert_eq!(
+            resolve_image_mime(&msf1_seq, "burst.heifs", None),
+            "image/heif-sequence"
+        );
+    }
 }
