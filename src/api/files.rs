@@ -88,40 +88,34 @@ impl MaxClient {
         file_name: String,
         mime: Option<String>,
     ) -> Value {
-        let ext = file_name
-        .split('.')
-        .last()
-        .map(|e| e.to_lowercase());
-
-        let mime = if let Some(m) = mime {
-            m
-        } else if let Some(ext) = ext {
-            match ext.as_str() {
-                "jpg" | "jpeg" => "image/jpeg".to_string(),
-                "png" => "image/png".to_string(),
-                "webp" => "image/webp".to_string(),
-                _ => {
-                    return json!({ "error": "Unsupported file extension" });
-                }
-            }
-        } else {
-            return json!({ "error": "Failed to determine MIME type" });
-        };
-
         let mut file_bytes = Vec::new();
-        if let Err(_) = file.read_to_end(&mut file_bytes).await {
+        if file.read_to_end(&mut file_bytes).await.is_err() {
             return json!({ "error": "Failed to read photo" });
         }
+        if file_bytes.is_empty() {
+            return json!({ "error": "Empty file" });
+        }
 
-        let ext = mime.split('/').last().unwrap_or("jpg");
+        let resolved_mime = resolve_image_mime(&file_bytes, &file_name, mime.as_deref());
+        let ext = match resolved_mime.as_str() {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/heic" => "heic",
+            "image/heif" => "heif",
+            "image/avif" => "avif",
+            "image/bmp" => "bmp",
+            _ => "jpg",
+        };
 
-        let form = multipart::Form::new().part(
-            "file",
-            multipart::Part::bytes(file_bytes)
+        let part = match multipart::Part::bytes(file_bytes)
             .file_name(format!("image.{}", ext))
-            .mime_str(&mime)
-            .unwrap(),
-        );
+            .mime_str(&resolved_mime)
+        {
+            Ok(p) => p,
+            Err(e) => return json!({ "error": format!("Invalid MIME type: {}", e) }),
+        };
+        let form = multipart::Form::new().part("file", part);
 
         let client = self.http_client().await;
         let response = match client.post(upload_url)
@@ -300,4 +294,54 @@ fn encode_upload_filename(filename: &str) -> String {
         }
     }
     encoded
+}
+
+fn resolve_image_mime(bytes: &[u8], file_name: &str, hint: Option<&str>) -> String {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
+            return "image/heic".to_string();
+        }
+        if brand == b"avif" || brand == b"avis" {
+            return "image/avif".to_string();
+        }
+    }
+    if bytes.starts_with(b"BM") {
+        return "image/bmp".to_string();
+    }
+
+    if let Some(m) = hint.map(str::trim).filter(|m| !m.is_empty()) {
+        let lower = m.to_lowercase();
+        if lower.starts_with("image/") && lower != "image/*" {
+            return lower;
+        }
+    }
+
+    if let Some(ext) = file_name.rsplit('.').next().map(|e| e.to_lowercase()) {
+        match ext.as_str() {
+            "jpg" | "jpeg" => return "image/jpeg".to_string(),
+            "png" => return "image/png".to_string(),
+            "webp" => return "image/webp".to_string(),
+            "gif" => return "image/gif".to_string(),
+            "heic" => return "image/heic".to_string(),
+            "heif" => return "image/heif".to_string(),
+            "avif" => return "image/avif".to_string(),
+            "bmp" => return "image/bmp".to_string(),
+            _ => {}
+        }
+    }
+
+    "image/jpeg".to_string()
 }
