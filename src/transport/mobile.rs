@@ -347,7 +347,7 @@ pub(crate) fn decode_binary_payload(
     let decompressed;
     let final_payload_bytes: &[u8] = if comp_flag == 0xFF {
         use std::io::Read;
-        let mut decoder = zstd::stream::read::Decoder::new(payload_buf)
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(payload_buf)
             .map_err(|e| Error::ApiResponse(serde_json::json!({"error": "Zstd error", "details": e.to_string()})))?;
         let mut buf = Vec::new();
         decoder
@@ -357,6 +357,14 @@ pub(crate) fn decode_binary_payload(
             .map_err(|e| Error::ApiResponse(serde_json::json!({"error": "Zstd error", "details": e.to_string()})))?;
         if buf.len() > MAX_DECOMPRESSED_SIZE {
             return Err(Error::ApiResponse(serde_json::json!({"error": "Zstd error", "details": "Decompressed payload exceeds 5 MiB limit"})));
+        }
+        if let Some(expected) = decoder.decoder.get_checksum_from_data() {
+            if decoder.decoder.get_calculated_checksum() != Some(expected) {
+                return Err(Error::ApiResponse(serde_json::json!({
+                    "error": "Zstd error",
+                    "details": "Zstd content checksum mismatch"
+                })));
+            }
         }
         decompressed = buf;
         &decompressed
@@ -521,6 +529,26 @@ mod tests {
         let resp = decode_binary_payload(10, 1, 9, 49, 0xFF, &compressed).expect("decode zstd");
         assert_eq!(resp.payload["ok"], true);
         assert_eq!(resp.payload["msg"], "zstd_test");
+    }
+
+    #[test]
+    fn decode_zstd_rejects_checksum_mismatch() {
+        let mp = json_to_msgpack(&serde_json::json!({ "ok": true }));
+        let mut raw = Vec::new();
+        rmpv::encode::write_value(&mut raw, &mp).expect("msgpack");
+
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).expect("encoder");
+        encoder.include_checksum(true).expect("include checksum");
+        std::io::Write::write_all(&mut encoder, &raw).expect("write");
+        let mut compressed = encoder.finish().expect("finish");
+
+        // Corrupt the 4-byte trailing content checksum.
+        let last = compressed.len() - 1;
+        compressed[last] ^= 0x01;
+
+        let err = decode_binary_payload(10, 1, 9, 49, 0xFF, &compressed)
+            .expect_err("checksum mismatch must fail");
+        assert!(matches!(err, Error::ApiResponse(_)));
     }
 
     #[test]
