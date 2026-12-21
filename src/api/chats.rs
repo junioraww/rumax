@@ -66,6 +66,19 @@ impl MaxClient {
         self.send_and_wait(48, payload, 0).await
     }
 
+    pub async fn get_chats_list(
+        &self,
+        marker: i64,
+        count: i64,
+    ) -> ClientResult<Response> {
+        let payload = json!({
+            "marker": marker,
+            "count": count,
+        });
+
+        self.send_and_wait(53, payload, 0).await
+    }
+
     pub async fn create_group(
         &self,
         title: String,
