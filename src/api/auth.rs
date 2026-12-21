@@ -313,23 +313,24 @@ impl MaxClient {
         }
     }
     
-    pub async fn sync(
+    async fn build_login_payload(
         &self,
-        sync_state: Option<SyncState>,
-    ) -> ClientResult<(Response, Option<Response>, SyncState)> {
-        let mut sync_state = sync_state.unwrap_or_default();
-
-        let (token, identity, calls_seed, version_provider, interactive) = {
+        sync_state: &SyncState,
+        interactive_override: Option<bool>,
+    ) -> ClientResult<(Value, bool, String, Option<u64>)> {
+        let (token, identity, calls_seed, version_provider, state_interactive, expected_generation) = {
             let state = self.state.lock().await;
             (
                 state.token.clone().ok_or_else(|| Error::ConnectionFailed("No token set".into()))?,
-             state.identity.clone().ok_or_else(|| Error::ConnectionFailed("No identity set".into()))?,
-             state.calls_seed,
-             state.version_provider.clone(),
-             state.interactive,
+                state.identity.clone().ok_or_else(|| Error::ConnectionFailed("No identity set".into()))?,
+                state.calls_seed,
+                state.version_provider.clone(),
+                state.interactive,
+                state.remote_call_hook.is_none().then_some(state.generation),
             )
         };
 
+        let interactive = interactive_override.unwrap_or(state_interactive);
         let is_web = identity.user_agent.device_type.eq_ignore_ascii_case("web");
         let chat_cache_fingerprint =
             self.generate_mobile_fingerprint(&identity, calls_seed, &version_provider).await?;
@@ -390,14 +391,50 @@ impl MaxClient {
             p
         };
 
-        let login_response = self.send_and_wait(19, payload, 0).await?;
-        self.state.lock().await.is_synced = true;
+        Ok((payload, is_web, token, expected_generation))
+    }
 
-        if let Some(new_token) = login_response.payload.get("token").and_then(|t| t.as_str()) {
-            if new_token != token {
-                self.set_token(new_token.to_string()).await;
+    async fn send_login_for_generation(
+        &self,
+        sync_state: &SyncState,
+        interactive_override: Option<bool>,
+    ) -> ClientResult<(Response, bool)> {
+        let (payload, is_web, token, expected_generation) =
+            self.build_login_payload(sync_state, interactive_override).await?;
+        let login_response = self
+            .send_and_wait_with_generation(19, payload, 0, expected_generation)
+            .await?;
+
+        let mut state = self.state.lock().await;
+        if let Some(expected) = expected_generation {
+            if state.is_closed || state.generation != expected {
+                return Err(Error::ConnectionClosed("Сессия изменилась во время входа".to_string()));
             }
         }
+        state.is_synced = true;
+        if let Some(new_token) = login_response.payload.get("token").and_then(|t| t.as_str()) {
+            if new_token != token && state.token.as_deref() == Some(token.as_str()) {
+                state.token = Some(new_token.to_string());
+            }
+        }
+        drop(state);
+
+        Ok((login_response, is_web))
+    }
+
+    pub async fn login_for_logout(&self) -> ClientResult<Response> {
+        let (login_response, _is_web) = self
+            .send_login_for_generation(&SyncState::default(), Some(false))
+            .await?;
+        Ok(login_response)
+    }
+
+    pub async fn sync(
+        &self,
+        sync_state: Option<SyncState>,
+    ) -> ClientResult<(Response, Option<Response>, SyncState)> {
+        let mut sync_state = sync_state.unwrap_or_default();
+        let (login_response, is_web) = self.send_login_for_generation(&sync_state, None).await?;
 
         let has_more_chats = login_response
             .payload
@@ -829,5 +866,20 @@ mod tests {
         client.sync(Some(state)).await.unwrap();
         let second_login = events.try_recv().unwrap();
         assert!(second_login["request"]["payload"].get("aId").is_some());
+    }
+
+    #[tokio::test]
+    async fn login_for_logout_marks_synced_and_skips_login2() {
+        let client = mobile_client(false).await;
+        let mut events = client.subscribe();
+
+        let resp = client.login_for_logout().await.unwrap();
+        assert_eq!(resp.opcode, 19);
+        assert!(client.is_synced().await);
+
+        let login_event = events.try_recv().unwrap();
+        assert_eq!(login_event["request"]["opcode"], 19);
+        assert_eq!(login_event["request"]["payload"]["interactive"], false);
+        assert!(events.try_recv().is_err());
     }
 }

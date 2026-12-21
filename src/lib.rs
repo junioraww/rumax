@@ -714,8 +714,7 @@ impl MaxClient {
         Ok(handshake_response)
     }
     
-    pub async fn disconnect(&self) {
-        let mut state = self.state.lock().await;
+    fn reset_state_on_disconnect(state: &mut ClientState) {
         state.is_closed = true;
         state.is_synced = false;
         state.generation = next_generation();
@@ -739,9 +738,24 @@ impl MaxClient {
         state.token = None;
         state.user_id = None;
         state.seq = 0;
+    }
+
+    pub(crate) async fn disconnect_if_generation(&self, expected_generation: Option<u64>) -> bool {
+        let mut state = self.state.lock().await;
+        if let Some(expected) = expected_generation {
+            if state.generation != expected {
+                return false;
+            }
+        }
+        Self::reset_state_on_disconnect(&mut state);
         drop(state);
 
         info!("Клиент отключен, состояние сброшено.");
+        true
+    }
+
+    pub async fn disconnect(&self) {
+        self.disconnect_if_generation(None).await;
     }
 
     fn close_generation_state(
@@ -884,7 +898,7 @@ impl MaxClient {
         self.send_and_wait_with_generation(opcode, payload, cmd, None).await
     }
 
-    async fn send_and_wait_with_generation(
+    pub(crate) async fn send_and_wait_with_generation(
         &self,
         opcode: u16,
         payload: serde_json::Value,
