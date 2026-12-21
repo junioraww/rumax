@@ -302,22 +302,54 @@ impl MaxClient {
         self.send_and_wait(59, payload, 0).await
     }
 
+    async fn send_chat_settings_entry(
+        &self,
+        chat_id: i64,
+        entry: Map<String, Value>,
+    ) -> ClientResult<Response> {
+        let mut chats = Map::new();
+        chats.insert(chat_id.to_string(), Value::Object(entry));
+
+        let payload = json!({
+            "settings": {
+                "chats": Value::Object(chats)
+            }
+        });
+
+        self.send_and_wait(22, payload, 0).await
+    }
+
+    pub async fn update_chat_config(
+        &self,
+        chat_id: i64,
+        dont_disturb_until: i64,
+        fav_index: Option<i64>,
+        sound: bool,
+        vibr: bool,
+        led: bool,
+    ) -> ClientResult<Response> {
+        let mut entry = Map::new();
+        entry.insert("dontDisturbUntil".into(), json!(dont_disturb_until));
+        if let Some(fav) = fav_index {
+            entry.insert("favIndex".into(), json!(fav));
+        }
+        entry.insert("sound".into(), json!(sound));
+        entry.insert("vibr".into(), json!(vibr));
+        entry.insert("led".into(), json!(led));
+
+        self.send_chat_settings_entry(chat_id, entry).await
+    }
+
+    /// Updates only `dontDisturbUntil` for `chat_id`; use [`Self::update_chat_config`]
+    /// when full notification flags (`sound`/`vibr`/`led`) are available.
     pub async fn set_chat_mute(
         &self,
         chat_id: i64,
         dont_disturb_until: i64,
     ) -> ClientResult<Response> {
-        let payload = json!({
-            "settings": {
-                "chats": {
-                    chat_id.to_string(): {
-                        "dontDisturbUntil": dont_disturb_until
-                    }
-                }
-            }
-        });
-
-        self.send_and_wait(22, payload, 0).await
+        let mut entry = Map::new();
+        entry.insert("dontDisturbUntil".into(), json!(dont_disturb_until));
+        self.send_chat_settings_entry(chat_id, entry).await
     }
 
     pub async fn update_user_settings(
