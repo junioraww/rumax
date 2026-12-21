@@ -220,6 +220,14 @@ pub struct MobileWriter {
 }
 
 fn json_to_msgpack(val: &JsonValue) -> MsgPackValue {
+    json_to_msgpack_inner(val, false, false)
+}
+
+fn json_to_msgpack_inner(
+    val: &JsonValue,
+    in_settings: bool,
+    in_settings_chats: bool,
+) -> MsgPackValue {
     match val {
         JsonValue::Null => MsgPackValue::Nil,
         JsonValue::Bool(b) => MsgPackValue::Boolean(*b),
@@ -235,17 +243,29 @@ fn json_to_msgpack(val: &JsonValue) -> MsgPackValue {
             }
         }
         JsonValue::String(s) => MsgPackValue::String(s.as_str().into()),
-        JsonValue::Array(arr) => {
-            MsgPackValue::Array(arr.iter().map(json_to_msgpack).collect())
-        }
+        JsonValue::Array(arr) => MsgPackValue::Array(
+            arr.iter()
+                .map(|item| json_to_msgpack_inner(item, false, false))
+                .collect(),
+        ),
         JsonValue::Object(obj) => {
             let mut map = Vec::new();
             for (k, v) in obj {
-                if (k == "mode" || k == "chatCacheFingerprint" || k == "chatsCountGroups" || k == "wave" || k == "previewData") && v.is_array() {
+                if (k == "mode"
+                    || k == "chatCacheFingerprint"
+                    || k == "chatsCountGroups"
+                    || k == "wave"
+                    || k == "previewData")
+                    && v.is_array()
+                {
                     let arr = v.as_array().unwrap();
                     let bytes: Vec<u8> = arr
                         .iter()
-                        .filter_map(|x| x.as_u64().map(|n| n as u8).or_else(|| x.as_i64().map(|n| n as u8)))
+                        .filter_map(|x| {
+                            x.as_u64()
+                                .map(|n| n as u8)
+                                .or_else(|| x.as_i64().map(|n| n as u8))
+                        })
                         .collect();
 
                     map.push((
@@ -265,9 +285,21 @@ fn json_to_msgpack(val: &JsonValue) -> MsgPackValue {
                     continue;
                 }
 
+                let key_val = if in_settings_chats {
+                    if let Ok(id) = k.parse::<i64>() {
+                        MsgPackValue::Integer(id.into())
+                    } else {
+                        MsgPackValue::String(k.as_str().into())
+                    }
+                } else {
+                    MsgPackValue::String(k.as_str().into())
+                };
+
+                let child_in_settings = k == "settings";
+                let child_in_settings_chats = in_settings && k == "chats";
                 map.push((
-                    MsgPackValue::String(k.as_str().into()),
-                          json_to_msgpack(v),
+                    key_val,
+                    json_to_msgpack_inner(v, child_in_settings, child_in_settings_chats),
                 ));
             }
             MsgPackValue::Map(map)
@@ -559,5 +591,37 @@ mod tests {
         assert_eq!(id.a_id.as_deref().map(str::len), Some(36));
         assert_eq!(id.user_agent.push_device_type.as_deref(), Some("GCM"));
         assert_eq!(id.mt_instance.len(), 36);
+    }
+
+    #[test]
+    fn settings_chats_keys_encode_as_msgpack_integers() {
+        let payload = serde_json::json!({
+            "settings": {
+                "chats": {
+                    "-100123456": {
+                        "dontDisturbUntil": -1,
+                        "sound": true,
+                        "vibr": true,
+                        "led": true
+                    }
+                }
+            }
+        });
+        let mp = json_to_msgpack(&payload);
+        let root_map = mp.as_map().expect("root map");
+        let settings_val = root_map
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("settings"))
+            .map(|(_, v)| v)
+            .expect("settings");
+        let chats_val = settings_val
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("chats"))
+            .map(|(_, v)| v)
+            .expect("chats");
+        let chats_map = chats_val.as_map().expect("chats map");
+        assert_eq!(chats_map[0].0.as_i64(), Some(-100123456));
     }
 }
