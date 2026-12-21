@@ -399,8 +399,17 @@ impl MaxClient {
             }
         }
 
+        let has_more_chats = login_response
+            .payload
+            .get("chatMarker")
+            .and_then(|m| m.as_i64())
+            .unwrap_or(0)
+            > 0;
+
         if let Some(time) = login_response.payload.get("time").and_then(|t| t.as_i64()) {
-            sync_state.chats_sync = time;
+            if !has_more_chats {
+                sync_state.chats_sync = time;
+            }
             sync_state.contacts_sync = time;
             sync_state.calls_sync = time;
             sync_state.last_login = time;
