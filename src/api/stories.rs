@@ -7,12 +7,18 @@ impl MaxClient {
         &self,
         cursor: Option<String>,
         count: i64,
+        prefetch_count: Option<i64>,
     ) -> ClientResult<Response> {
-        let payload = json!({
-            "cursor": cursor.unwrap_or_else(|| "0".to_string()),
-            "count": count,
-        });
-        self.send_and_wait(208, payload, 0).await
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "cursor".to_string(),
+            json!(cursor.unwrap_or_else(|| "0".to_string())),
+        );
+        payload.insert("count".to_string(), json!(count));
+        if let Some(pc) = prefetch_count {
+            payload.insert("prefetchCount".to_string(), json!(pc));
+        }
+        self.send_and_wait(208, Value::Object(payload), 0).await
     }
 
     pub async fn get_stories_list_by_owners(
@@ -128,5 +134,18 @@ impl MaxClient {
             "storyIds": story_ids,
         });
         self.send_and_wait(220, payload, 0).await
+    }
+
+    pub async fn get_stories_history(
+        &self,
+        count: i64,
+        marker: Option<i64>,
+    ) -> ClientResult<Response> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("count".to_string(), json!(count));
+        if let Some(m) = marker.filter(|&v| v != 0) {
+            payload.insert("marker".to_string(), json!(m));
+        }
+        self.send_and_wait(219, Value::Object(payload), 0).await
     }
 }
