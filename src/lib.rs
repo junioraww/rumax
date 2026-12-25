@@ -207,6 +207,7 @@ struct ClientState {
     seq: u64,
     temp_token: Option<String>,
     token: Option<String>,
+    auth_epoch: u64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<ClientResult<Response>>>>>,
     shutdown_tx: Option<broadcast::Sender<()>>,
     user_id: Option<u64>,
@@ -260,6 +261,7 @@ impl MaxClient {
                 seq: 0,
                 temp_token: None,
                 token: None,
+                auth_epoch: 0,
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 shutdown_tx: Some(shutdown_tx),
                 user_id: None,
@@ -362,6 +364,14 @@ impl MaxClient {
     
     pub async fn set_user_id(&self, user_id: u64) {
         self.state.lock().await.user_id = Some(user_id);
+    }
+
+    pub async fn clear_auth_state(&self) {
+        let mut state = self.state.lock().await;
+        state.user_id = None;
+        state.token = None;
+        state.temp_token = None;
+        state.auth_epoch = state.auth_epoch.wrapping_add(1);
     }
 
     pub async fn set_telemetry_mode(&self, mode: String) {
@@ -581,7 +591,7 @@ impl MaxClient {
         info!("Разделение потоков и запуск задач...");
 
         let generation = next_generation();
-        let (shutdown_rx_ping, handshake_response) = {
+        let (shutdown_rx_ping, client_session_id) = {
             let mut state_lock = self.state.lock().await;
             if state_lock.generation != expected_generation {
                 info!("Соединение отменено (поколение изменилось во время подключения)");
@@ -598,7 +608,8 @@ impl MaxClient {
             state_lock.is_vpn = None;
             state_lock.calls_seed = None;
             state_lock.generation = generation;
-            state_lock.session_id = Utc::now().timestamp_millis();
+            let session_id = Utc::now().timestamp_millis();
+            state_lock.session_id = session_id;
 
             if let Some(old_shutdown) = state_lock.shutdown_tx.take() {
                 let _ = old_shutdown.send(());
@@ -628,9 +639,8 @@ impl MaxClient {
 
             state_lock.writer_tx = Some(writer_tx);
             state_lock.shutdown_tx = Some(shutdown_tx);
-            (shutdown_rx_ping, ())
+            (shutdown_rx_ping, session_id)
         };
-        let _ = handshake_response;
 
         debug!("Отправка Handshake");
 
@@ -641,12 +651,15 @@ impl MaxClient {
                 "userAgent": identity.user_agent.to_web_payload(),
             })
         } else {
-            json!({
-                "clientSessionId": 1,
-                "mt_instanceid": identity.mt_instance,
+            let mut payload = json!({
+                "clientSessionId": client_session_id,
                 "userAgent": identity.user_agent,
                 "deviceId": identity.device_id,
-            })
+            });
+            if !identity.mt_instance.is_empty() {
+                payload["mt_instanceid"] = json!(identity.mt_instance);
+            }
+            payload
         };
 
         struct HandshakeGuard {
@@ -688,6 +701,16 @@ impl MaxClient {
                 return Err(e);
             }
         };
+
+        if handshake_response
+            .payload
+            .get("app-update-type")
+            .and_then(|v| v.as_i64())
+            == Some(1)
+        {
+            self.invalidate_connection(generation, "App update required").await;
+            return Err(Error::ApiResponse(handshake_response.payload));
+        }
 
         let mut state = self.state.lock().await;
         if state.generation != generation || state.writer_tx.is_none() {
@@ -738,6 +761,7 @@ impl MaxClient {
         state.token = None;
         state.user_id = None;
         state.seq = 0;
+        state.auth_epoch = state.auth_epoch.wrapping_add(1);
     }
 
     pub(crate) async fn disconnect_if_generation(&self, expected_generation: Option<u64>) -> bool {

@@ -101,10 +101,10 @@ impl MaxClient {
             return Ok(None);
         }
 
-        let seed = calls_seed.ok_or_else(|| {
-            error!("handshake_response.calls_seed is missing");
-            Error::ConnectionFailed("handshake_response.calls_seed is missing".into())
-        })?;
+        let Some(seed) = calls_seed else {
+            debug!("handshake_response.calls_seed is missing; skipping mobile fingerprint");
+            return Ok(None);
+        };
 
         let app_ver = if identity.user_agent.app_version.is_empty() {
             "26.42.0"
@@ -141,15 +141,15 @@ impl MaxClient {
         &self,
         phone: String,
         auth_type: &str,
-        language: Option<&str>,
     ) -> ClientResult<Response> {
-        let (identity, calls_seed, version_provider, is_connected) = {
+        let (identity, calls_seed, version_provider, is_connected, auth_epoch) = {
             let state = self.state.lock().await;
             (
                 state.identity.clone(),
                 state.calls_seed,
                 state.version_provider.clone(),
                 state.writer_tx.is_some() && !state.is_closed,
+                state.auth_epoch,
             )
         };
 
@@ -166,7 +166,6 @@ impl MaxClient {
         let mut payload = json!({
             "phone": phone,
             "type": auth_type,
-            "language": language.unwrap_or("ru"),
         });
 
         if let Some(fp_bytes) = mode {
@@ -181,7 +180,7 @@ impl MaxClient {
 
         if let Some(token) = resp.payload.get("token").and_then(|t| t.as_str()) {
             info!("Received temp token: {}", token);
-            self.set_temp_token(token.to_string()).await;
+            self.set_token_for_epoch(auth_epoch, true, token.to_string()).await;
         }
 
         Ok(resp)
@@ -189,17 +188,18 @@ impl MaxClient {
 
     pub async fn start_auth(&self, phone: String) -> ClientResult<Response> {
         info!("Requesting auth code: phone_set={}", !phone.is_empty());
-        self.request_code_internal(phone, "START_AUTH", Some("ru")).await
+        self.request_code_internal(phone, "START_AUTH").await
     }
 
     pub async fn resend_auth(&self, phone: String) -> ClientResult<Response> {
         info!("Resending auth code: phone_set={}", !phone.is_empty());
-        self.request_code_internal(phone, "RESEND", Some("ru")).await
+        self.request_code_internal(phone, "RESEND").await
     }
     
     pub async fn check_code(&self, code: String) -> ClientResult<Response> {
         let state = self.state.lock().await;
         let token = state.temp_token.as_ref().ok_or("No temporary token found".to_string())?;
+        let auth_epoch = state.auth_epoch;
         
         let payload = json!({ "token": token, "verifyCode": code, "authTokenType": "CHECK_CODE" });
         
@@ -208,11 +208,12 @@ impl MaxClient {
         let resp = self.send_and_wait(18, payload, 0).await?;
         
         log::debug!("check_code response {:?}", resp);
-        self.update_tokens_from_payload(&resp.payload).await;
+        self.update_tokens_from_payload_for_epoch(&resp.payload, auth_epoch).await;
         Ok(resp)
     }
 
     pub async fn check_password(&self, password: String, track_id: String) -> ClientResult<Response> {
+        let auth_epoch = self.state.lock().await.auth_epoch;
         let payload = json!({
             "password": password,
             "trackId": track_id,
@@ -221,7 +222,7 @@ impl MaxClient {
         let resp = self.send_and_wait(115, payload, 0).await?;
 
         log::debug!("check_password response {:?}", resp);
-        self.update_tokens_from_payload(&resp.payload).await;
+        self.update_tokens_from_payload_for_epoch(&resp.payload, auth_epoch).await;
         Ok(resp)
     }
 
@@ -232,9 +233,9 @@ impl MaxClient {
         photo_id: Option<i64>,
         avatar_type: Option<String>,
     ) -> ClientResult<Response> {
-        let reg_token = {
+        let (reg_token, auth_epoch) = {
             let state = self.state.lock().await;
-            state.temp_token.clone()
+            (state.temp_token.clone(), state.auth_epoch)
         };
 
         let mut payload = json!({
@@ -251,26 +252,20 @@ impl MaxClient {
             payload["token"] = json!(token);
         }
 
-        if let Some(ref last) = last_name {
+        if let Some(last) = last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             payload["lastName"] = json!(last);
         }
 
-        let mut resp = self.send_and_wait(23, payload, 0).await?;
+        let resp = self.send_and_wait(23, payload, 0).await?;
 
-        let final_token = resp
-            .payload
-            .get("token")
-            .and_then(|t| t.as_str().map(|s| s.to_string()))
-            .or(reg_token);
-
-        if let Some(ref token) = final_token {
-            self.set_token(token.clone()).await;
-            if resp.payload.get("token").is_none() {
-                if let Some(obj) = resp.payload.as_object_mut() {
-                    obj.insert("token".to_string(), json!(token));
-                }
-            }
-        }
+        let Some(token) = Self::extract_login_token(&resp.payload) else {
+            return Err(Error::ApiResponse(json!({
+                "error": "register.missing_token",
+                "message": "Missing login token in register response",
+                "payload": resp.payload,
+            })));
+        };
+        self.set_token_for_epoch(auth_epoch, false, token).await;
 
         Ok(resp)
     }
@@ -284,30 +279,49 @@ impl MaxClient {
     }
 
     pub async fn check_call_status(&self, track_id: String) -> ClientResult<Response> {
+        let auth_epoch = self.state.lock().await.auth_epoch;
         let resp = self.send_and_wait(294, json!({ "trackId": track_id }), 0).await?;
-        self.update_tokens_from_payload(&resp.payload).await;
+        self.update_tokens_from_payload_for_epoch(&resp.payload, auth_epoch).await;
         Ok(resp)
     }
 
     pub async fn auth_by_track(&self, track_id: String) -> ClientResult<Response> {
+        let auth_epoch = self.state.lock().await.auth_epoch;
         let resp = self.send_and_wait(291, json!({ "trackId": track_id }), 0).await?;
-        self.update_tokens_from_payload(&resp.payload).await;
+        self.update_tokens_from_payload_for_epoch(&resp.payload, auth_epoch).await;
         Ok(resp)
     }
 
-    async fn update_tokens_from_payload(&self, payload: &Value) {
-        if let Some(token_attrs) = payload.get("tokenAttrs").and_then(|t| t.as_object()) {
-            for (token_type, value) in token_attrs {
-                if let Some(token) = value.get("token").and_then(|t| t.as_str()) {
-                    match token_type.as_str() {
-                        "REGISTER" => {
-                            self.set_temp_token(token.to_string()).await;
-                        }
-                        "LOGIN" => {
-                            self.set_token(token.to_string()).await;
-                        }
-                        _ => {}
+    async fn set_token_for_epoch(&self, expected_epoch: u64, is_temp: bool, token: String) {
+        let mut state = self.state.lock().await;
+        if state.auth_epoch != expected_epoch {
+            return;
+        }
+        if is_temp {
+            state.temp_token = Some(token);
+        } else {
+            state.token = Some(token);
+        }
+    }
+
+    async fn update_tokens_from_payload_for_epoch(&self, payload: &Value, expected_epoch: u64) {
+        let Some(token_attrs) = payload.get("tokenAttrs").and_then(|t| t.as_object()) else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        if state.auth_epoch != expected_epoch {
+            return;
+        }
+        for (token_type, value) in token_attrs {
+            if let Some(token) = value.get("token").and_then(|t| t.as_str()) {
+                match token_type.as_str() {
+                    "REGISTER" => {
+                        state.temp_token = Some(token.to_string());
                     }
+                    "LOGIN" => {
+                        state.token = Some(token.to_string());
+                    }
+                    _ => {}
                 }
             }
         }
