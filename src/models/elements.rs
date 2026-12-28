@@ -117,4 +117,15 @@ impl ContentElement {
             attributes: None,
         }
     }
+
+    pub fn with_animoji(from: usize, length: usize, animoji_id: i64) -> Self {
+        Self {
+            style: RichTextStyle::Animoji,
+            from,
+            length,
+            entity_id: Some(animoji_id),
+            entity_name: None,
+            attributes: None,
+        }
+    }
 }
