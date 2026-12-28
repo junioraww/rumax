@@ -22,7 +22,15 @@ impl MaxClient {
 
     pub async fn get_animoji_sets(&self, sync: i64) -> ClientResult<Response> {
         let payload = json!({
-            "type": "ANIMOJI_SET",
+            "type": "ANIMOJI",
+            "sync": sync,
+        });
+        self.send_and_wait(27, payload, 0).await
+    }
+
+    pub async fn get_reactions(&self, sync: i64) -> ClientResult<Response> {
+        let payload = json!({
+            "type": "REACTION",
             "sync": sync,
         });
         self.send_and_wait(27, payload, 0).await
