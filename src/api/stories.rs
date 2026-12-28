@@ -7,6 +7,14 @@ impl MaxClient {
         &self,
         cursor: Option<String>,
         count: i64,
+    ) -> ClientResult<Response> {
+        self.get_stories_feed_with_prefetch(cursor, count, None).await
+    }
+
+    pub async fn get_stories_feed_with_prefetch(
+        &self,
+        cursor: Option<String>,
+        count: i64,
         prefetch_count: Option<i64>,
     ) -> ClientResult<Response> {
         let mut payload = serde_json::Map::new();
@@ -46,7 +54,7 @@ impl MaxClient {
         story_id: u64,
     ) -> ClientResult<Response> {
         let payload = json!({
-            "storyId": story_id,
+            "storyIds": [story_id],
         });
         self.send_and_wait(211, payload, 0).await
     }
@@ -57,11 +65,13 @@ impl MaxClient {
         filter: i64,
         marker: i64,
     ) -> ClientResult<Response> {
-        let payload = json!({
+        let mut payload = json!({
             "storyId": story_id,
             "filter": filter,
-            "marker": marker,
         });
+        if marker != 0 {
+            payload["marker"] = json!(marker);
+        }
         self.send_and_wait(212, payload, 0).await
     }
 
@@ -107,10 +117,22 @@ impl MaxClient {
         story_id: u64,
         settings: i64,
     ) -> ClientResult<Response> {
-        let payload = json!({
+        self.edit_story_with_blacklist(story_id, settings, None).await
+    }
+
+    pub async fn edit_story_with_blacklist(
+        &self,
+        story_id: u64,
+        settings: i64,
+        blacklist_ids: Option<Vec<u64>>,
+    ) -> ClientResult<Response> {
+        let mut payload = json!({
             "storyId": story_id,
             "settings": settings,
         });
+        if let Some(ids) = blacklist_ids {
+            payload["blacklistIds"] = json!(ids);
+        }
         self.send_and_wait(217, payload, 0).await
     }
 

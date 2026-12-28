@@ -140,6 +140,18 @@ impl MaxClient {
         self.send_and_wait(34, payload, 0).await
     }
 
+    pub async fn set_contact_stories_hidden(
+        &self,
+        contact_id: u64,
+        hidden: bool,
+    ) -> ClientResult<Response> {
+        let payload = json!({
+            "contactId": contact_id,
+            "action": if hidden { "HIDE_STORIES" } else { "SHOW_STORIES" },
+        });
+        self.send_and_wait(34, payload, 0).await
+    }
+
     pub async fn upload_phonebook_contacts(
         &self,
         contact_list: std::collections::HashMap<String, serde_json::Value>,
