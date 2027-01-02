@@ -291,13 +291,26 @@ pub async fn open_proxied_stream(
     .map_err(|_| Error::ConnectionFailed("Proxy tunnel connection/handshake timed out".into()))?
 }
 
+fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    #[cfg(not(any(target_os = "windows", target_os = "openbsd", target_os = "netbsd")))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let _ = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(25)));
+}
+
 async fn connect_direct(host: &str, port: u16) -> ClientResult<TcpStream> {
     let addr = format_host_port(host, port);
     let stream = timeout(Duration::from_secs(15), TcpStream::connect(&addr))
         .await
         .map_err(|_| Error::ConnectionFailed("Direct TCP connection timeout".into()))?
         .map_err(|e| Error::ConnectionFailed(format!("Direct TCP failed: {}", e)))?;
-    let _ = stream.set_nodelay(true);
+    configure_tcp_socket(&stream);
     Ok(stream)
 }
 
@@ -311,7 +324,7 @@ async fn connect_http_connect(
         .await
         .map_err(|_| Error::ConnectionFailed("HTTP proxy connection timeout".into()))?
         .map_err(|e| Error::ConnectionFailed(format!("HTTP proxy failed: {}", e)))?;
-    let _ = stream.set_nodelay(true);
+    configure_tcp_socket(&stream);
 
     let target_host_header = if target_host.contains(':') && !target_host.starts_with('[') {
         format!("[{}]", target_host)
@@ -414,7 +427,7 @@ async fn connect_socks5(
         .await
         .map_err(|_| Error::ConnectionFailed("SOCKS5 proxy connection timeout".into()))?
         .map_err(|e| Error::ConnectionFailed(format!("SOCKS5 proxy failed: {}", e)))?;
-    let _ = stream.set_nodelay(true);
+    configure_tcp_socket(&stream);
 
     let has_auth = proxy
         .username
